@@ -1,0 +1,657 @@
+// Prisma schema — the data model of the chat backend.
+//
+// Design notes live in docs/database.md (relationships, indexes, query patterns, scaling limits).
+// Constraints Prisma cannot express (CHECKs) are added in SQL inside the migrations and are
+// listed at the end of docs/database.md. Every table and column uses snake_case in PostgreSQL.
+
+generator client {
+  provider            = "prisma-client"
+  output              = "../src/generated/prisma"
+  // The application is compiled to CommonJS (see tsconfig.json / ADR-0002).
+  moduleFormat        = "cjs"
+  // Extensionless relative imports resolve the same way under tsc (CommonJS) and Jest.
+  importFileExtension = ""
+  previewFeatures     = ["postgresqlExtensions", "relationJoins"]
+}
+
+datasource db {
+  provider   = "postgresql"
+  // Trigram indexes power substring search on usernames, names, titles and messages.
+  extensions = [pg_trgm]
+}
+
+// ─── Enums ──────────────────────────────────────────────────────────────────────────────────
+
+enum UserRole {
+  USER
+  ADMIN
+
+  @@map("user_role")
+}
+
+/// Accounts are never hard-deleted: DEACTIVATED is the soft-deleted state (profile anonymised).
+enum UserStatus {
+  ACTIVE
+  SUSPENDED
+  DEACTIVATED
+
+  @@map("user_status")
+}
+
+enum SessionRevokeReason {
+  LOGOUT
+  LOGOUT_ALL
+  PASSWORD_CHANGED
+  PASSWORD_RESET
+  REFRESH_TOKEN_REUSE
+  REVOKED_BY_USER
+  ACCOUNT_SUSPENDED
+  ACCOUNT_DEACTIVATED
+  /// Signed out automatically: a new sign-in exceeded the per-user device limit.
+  SESSION_LIMIT
+
+  @@map("session_revoke_reason")
+}
+
+enum OneTimeTokenPurpose {
+  EMAIL_VERIFICATION
+  PASSWORD_RESET
+
+  @@map("one_time_token_purpose")
+}
+
+enum ConversationType {
+  DIRECT
+  GROUP
+
+  @@map("conversation_type")
+}
+
+enum MemberRole {
+  OWNER
+  ADMIN
+  MEMBER
+
+  @@map("member_role")
+}
+
+enum MessageType {
+  TEXT
+  IMAGE
+  FILE
+  AUDIO
+  VIDEO
+  /// Membership changes, renames, ... rendered by clients from `system_event`.
+  SYSTEM
+
+  @@map("message_type")
+}
+
+enum AttachmentKind {
+  IMAGE
+  FILE
+  AUDIO
+  VIDEO
+
+  @@map("attachment_kind")
+}
+
+enum AttachmentStatus {
+  /// Stored; background processing (thumbnail, metadata) still running.
+  PROCESSING
+  READY
+  FAILED
+
+  @@map("attachment_status")
+}
+
+enum NotificationType {
+  NEW_MESSAGE
+  MENTION
+  GROUP_INVITATION
+  MESSAGE_REACTION
+
+  @@map("notification_type")
+}
+
+enum PushPlatform {
+  ANDROID
+  IOS
+  WEB
+
+  @@map("push_platform")
+}
+
+enum ScheduledMessageStatus {
+  PENDING
+  /// Claimed by a dispatcher; a stale claim (crashed worker) is taken over by the sweep.
+  SENDING
+  SENT
+  CANCELLED
+  FAILED
+
+  @@map("scheduled_message_status")
+}
+
+enum ReportCategory {
+  SPAM
+  HARASSMENT
+  HATE
+  SEXUAL
+  VIOLENCE
+  SCAM
+  IMPERSONATION
+  OTHER
+
+  @@map("report_category")
+}
+
+enum ReportStatus {
+  OPEN
+  RESOLVED
+  DISMISSED
+
+  @@map("report_status")
+}
+
+// ─── Identity & authentication ─────────────────────────────────────────────────────────────
+
+model User {
+  id              String     @id @default(uuid(7)) @db.Uuid
+  /// Stored lower-cased (CHECK constraint), so uniqueness is case-insensitive.
+  email           String     @unique @db.VarChar(254)
+  /// Lower-case `[a-z0-9_]{3,30}` (CHECK constraint).
+  username        String     @unique @db.VarChar(30)
+  displayName     String     @map("display_name") @db.VarChar(64)
+  bio             String?    @db.VarChar(280)
+  /// Storage key of the avatar image; the URL is derived by the API.
+  avatarKey       String?    @map("avatar_key") @db.VarChar(255)
+  /// Argon2id PHC string.
+  passwordHash    String     @map("password_hash") @db.VarChar(255)
+  role            UserRole   @default(USER)
+  status          UserStatus @default(ACTIVE)
+  emailVerifiedAt DateTime?  @map("email_verified_at") @db.Timestamptz(3)
+  /// Privacy: when false, direct-conversation peers do not see when this user read their
+  /// messages, and this user does not see theirs (group receipts are always shared).
+  readReceipts    Boolean    @default(true) @map("read_receipts")
+  /// Updated when the user's last socket disconnects, not on every heartbeat.
+  lastSeenAt      DateTime?  @map("last_seen_at") @db.Timestamptz(3)
+  createdAt       DateTime   @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt       DateTime   @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  sessions             Session[]
+  pushDevices          PushDevice[]
+  oneTimeTokens        OneTimeToken[]
+  blocksMade           UserBlock[]          @relation("BlocksMade")
+  blocksReceived       UserBlock[]          @relation("BlocksReceived")
+  memberships          ConversationMember[]
+  conversationsCreated Conversation[]       @relation("ConversationCreator")
+  messages             Message[]
+  reactions            MessageReaction[]
+  mentions             MessageMention[]
+  pins                 PinnedMessage[]
+  starredMessages      StarredMessage[]
+  attachments          Attachment[]
+  notifications        Notification[]       @relation("NotificationRecipient")
+  notificationsCaused  Notification[]       @relation("NotificationActor")
+  scheduledMessages    ScheduledMessage[]
+  reportsFiled         Report[]             @relation("ReportReporter")
+  reportsAgainst       Report[]             @relation("ReportTargetUser")
+  reportsResolved      Report[]             @relation("ReportResolver")
+  hiddenMessages       MessageHide[]
+  stories              Story[]
+  storyViews           StoryView[]
+
+  @@index([username(ops: raw("gin_trgm_ops"))], type: Gin, map: "users_username_trgm_idx")
+  @@index([displayName(ops: raw("gin_trgm_ops"))], type: Gin, map: "users_display_name_trgm_idx")
+  @@map("users")
+}
+
+/// One logged-in device. Refresh tokens rotate within a session; revoking the session logs the
+/// device out everywhere (REST and WebSocket).
+model Session {
+  id            String               @id @default(uuid(7)) @db.Uuid
+  userId        String               @map("user_id") @db.Uuid
+  deviceName    String?              @map("device_name") @db.VarChar(100)
+  userAgent     String?              @map("user_agent") @db.VarChar(512)
+  ipAddress     String?              @map("ip_address") @db.VarChar(45)
+  createdAt     DateTime             @default(now()) @map("created_at") @db.Timestamptz(3)
+  lastUsedAt    DateTime             @default(now()) @map("last_used_at") @db.Timestamptz(3)
+  /// Absolute expiry: refreshing never extends a session beyond this.
+  expiresAt     DateTime             @map("expires_at") @db.Timestamptz(3)
+  revokedAt     DateTime?            @map("revoked_at") @db.Timestamptz(3)
+  revokedReason SessionRevokeReason? @map("revoked_reason")
+
+  user          User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+  refreshTokens RefreshToken[]
+  pushDevice    PushDevice?
+
+  @@index([userId, revokedAt])
+  @@map("sessions")
+}
+
+/// The push token (FCM registration token) of one signed-in device. Bound to the session that
+/// registered it: signing out, or revoking the session, stops the device's pushes. A token moves
+/// with its device, so registering it again from another session takes it over.
+model PushDevice {
+  id        String       @id @default(uuid(7)) @db.Uuid
+  userId    String       @map("user_id") @db.Uuid
+  sessionId String       @unique @map("session_id") @db.Uuid
+  platform  PushPlatform
+  token     String       @unique @db.VarChar(512)
+  createdAt DateTime     @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime     @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  user    User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  session Session @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("push_devices")
+}
+
+/// Refresh tokens are 256-bit random values; only their SHA-256 is stored. A token that was
+/// already rotated (`used_at` set) and is presented again is a replay: the session is revoked.
+model RefreshToken {
+  id        String    @id @default(uuid(7)) @db.Uuid
+  sessionId String    @map("session_id") @db.Uuid
+  tokenHash String    @unique @map("token_hash") @db.Char(64)
+  expiresAt DateTime  @map("expires_at") @db.Timestamptz(3)
+  usedAt    DateTime? @map("used_at") @db.Timestamptz(3)
+  createdAt DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  session Session @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+
+  @@index([sessionId])
+  @@index([expiresAt])
+  @@map("refresh_tokens")
+}
+
+/// Email verification and password reset tokens (hashed, single use, short-lived).
+model OneTimeToken {
+  id        String              @id @default(uuid(7)) @db.Uuid
+  userId    String              @map("user_id") @db.Uuid
+  purpose   OneTimeTokenPurpose
+  tokenHash String              @unique @map("token_hash") @db.Char(64)
+  expiresAt DateTime            @map("expires_at") @db.Timestamptz(3)
+  usedAt    DateTime?           @map("used_at") @db.Timestamptz(3)
+  createdAt DateTime            @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, purpose])
+  @@index([expiresAt])
+  @@map("one_time_tokens")
+}
+
+/// `blocker` no longer wants to hear from `blocked`. Checked in both directions for DMs.
+model UserBlock {
+  blockerId String   @map("blocker_id") @db.Uuid
+  blockedId String   @map("blocked_id") @db.Uuid
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  blocker User @relation("BlocksMade", fields: [blockerId], references: [id], onDelete: Cascade)
+  blocked User @relation("BlocksReceived", fields: [blockedId], references: [id], onDelete: Cascade)
+
+  @@id([blockerId, blockedId])
+  @@index([blockedId])
+  @@map("user_blocks")
+}
+
+// ─── Conversations ─────────────────────────────────────────────────────────────────────────
+
+model Conversation {
+  id                String           @id @default(uuid(7)) @db.Uuid
+  type              ConversationType
+  /// Groups only (CHECK constraint).
+  title             String?          @db.VarChar(100)
+  description       String?          @db.VarChar(500)
+  avatarKey         String?          @map("avatar_key") @db.VarChar(255)
+  /// DIRECT only: "<smaller user id>:<larger user id>". The unique index makes "one direct
+  /// conversation per pair of users" a database guarantee, even under concurrent requests.
+  directKey         String?          @unique @map("direct_key") @db.VarChar(73)
+  createdById       String?          @map("created_by_id") @db.Uuid
+  /// Last message sequence number handed out. Incremented atomically when a message is created;
+  /// the row lock serialises sends per conversation and gives a gap-free total order.
+  lastSeq           Int              @default(0) @map("last_seq")
+  /// Creation or the latest timeline entry, whichever is newer. Never null, so the
+  /// conversation list can use it as a keyset pagination key.
+  lastActivityAt    DateTime         @default(now()) @map("last_activity_at") @db.Timestamptz(3)
+  /// Disappearing messages: new messages expire this many seconds after creation.
+  messageTtlSeconds Int?             @map("message_ttl_seconds")
+  createdAt         DateTime         @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt         DateTime         @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  createdBy         User?                @relation("ConversationCreator", fields: [createdById], references: [id], onDelete: SetNull)
+  members           ConversationMember[]
+  messages          Message[]
+  pins              PinnedMessage[]
+  attachments       Attachment[]
+  notifications     Notification[]
+  scheduledMessages ScheduledMessage[]
+  reports           Report[]
+
+  @@index([title(ops: raw("gin_trgm_ops"))], type: Gin, map: "conversations_title_trgm_idx")
+  @@map("conversations")
+}
+
+/// Active membership. Leaving or being removed deletes the row (history is kept as SYSTEM
+/// messages). Read and delivery state are high-water marks, not per-message rows.
+model ConversationMember {
+  conversationId   String     @map("conversation_id") @db.Uuid
+  userId           String     @map("user_id") @db.Uuid
+  role             MemberRole @default(MEMBER)
+  joinedAt         DateTime   @default(now()) @map("joined_at") @db.Timestamptz(3)
+  /// Highest message seq read on any of the user's devices. Only ever increases.
+  lastReadSeq      Int        @default(0) @map("last_read_seq")
+  lastReadAt       DateTime?  @map("last_read_at") @db.Timestamptz(3)
+  /// Highest message seq delivered to any device. Always >= last_read_seq (CHECK constraint).
+  lastDeliveredSeq Int        @default(0) @map("last_delivered_seq")
+  mutedUntil       DateTime?  @map("muted_until") @db.Timestamptz(3)
+  /// Personal folder of the member ("WORK"); null when not filed.
+  folder           String?    @db.VarChar(20)
+  /// Unsent text, synced to the user's other devices.
+  draft            String?    @db.VarChar(4000)
+  draftUpdatedAt   DateTime?  @map("draft_updated_at") @db.Timestamptz(3)
+  /// "Clear chat": messages up to this seq are hidden for this member only.
+  clearedSeq       Int        @default(0) @map("cleared_seq")
+  clearedAt        DateTime?  @map("cleared_at") @db.Timestamptz(3)
+
+  conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  user         User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([conversationId, userId])
+  /// "My conversations": covers conversation_id too, so membership lookups by user are
+  /// index-only scans (the primary key cannot serve them: user_id is its second column).
+  @@index([userId, conversationId])
+  @@map("conversation_members")
+}
+
+// ─── Messages ──────────────────────────────────────────────────────────────────────────────
+
+model Message {
+  id                String      @id @default(uuid(7)) @db.Uuid
+  conversationId    String      @map("conversation_id") @db.Uuid
+  /// Position in the conversation (1, 2, 3, ...). Clients order by it and use it as sync cursor.
+  seq               Int
+  senderId          String      @map("sender_id") @db.Uuid
+  type              MessageType @default(TEXT)
+  /// Null for attachment-only messages, SYSTEM messages and deleted messages.
+  content           String?     @db.VarChar(4000)
+  /// Structured payload of SYSTEM messages, e.g. {"event":"member_added","userIds":[...]}.
+  systemEvent       Json?       @map("system_event")
+  /// Client-generated idempotency key: retries of the same send never create a second row.
+  clientMessageId   String?     @map("client_message_id") @db.Uuid
+  replyToId         String?     @map("reply_to_id") @db.Uuid
+  forwardedFromId   String?     @map("forwarded_from_id") @db.Uuid
+  /// Set for messages posted inside a thread; they are excluded from the main timeline.
+  threadRootId      String?     @map("thread_root_id") @db.Uuid
+  /// A thread reply that is also shown in the main conversation.
+  alsoInChannel     Boolean     @default(false) @map("also_in_channel")
+  threadReplyCount  Int         @default(0) @map("thread_reply_count")
+  lastThreadReplyAt DateTime?   @map("last_thread_reply_at") @db.Timestamptz(3)
+  editedAt          DateTime?   @map("edited_at") @db.Timestamptz(3)
+  /// Soft delete: content and attachments are removed, the row stays so seq has no holes.
+  deletedAt         DateTime?   @map("deleted_at") @db.Timestamptz(3)
+  /// Disappearing messages; expired rows are hidden immediately and purged by a job.
+  expiresAt         DateTime?   @map("expires_at") @db.Timestamptz(3)
+  createdAt         DateTime    @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt         DateTime    @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  conversation  Conversation      @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  /// Users are never hard-deleted (see UserStatus), so a message always has its sender.
+  sender        User              @relation(fields: [senderId], references: [id], onDelete: Restrict)
+  replyTo       Message?          @relation("MessageReplies", fields: [replyToId], references: [id], onDelete: SetNull)
+  replies       Message[]         @relation("MessageReplies")
+  forwardedFrom Message?          @relation("MessageForwards", fields: [forwardedFromId], references: [id], onDelete: SetNull)
+  forwards      Message[]         @relation("MessageForwards")
+  threadRoot    Message?          @relation("MessageThread", fields: [threadRootId], references: [id], onDelete: Cascade)
+  threadReplies Message[]         @relation("MessageThread")
+  reactions     MessageReaction[]
+  mentions      MessageMention[]
+  pin           PinnedMessage?
+  attachments   Attachment[]
+  notifications Notification[]
+  scheduledFrom ScheduledMessage?
+  reports       Report[]
+  hiddenBy      MessageHide[]
+  /// Opposite of StarredMessage.message: one row per user who starred this message.
+  starredBy     StarredMessage[]
+
+  @@unique([conversationId, seq])
+  @@unique([senderId, clientMessageId])
+  @@index([threadRootId, seq])
+  // Referencing columns of self-relations: without them, purging a message (disappearing
+  // messages) makes PostgreSQL scan the whole table to apply ON DELETE SET NULL.
+  @@index([replyToId])
+  @@index([forwardedFromId])
+  @@index([conversationId, updatedAt])
+  /// Message search, newest first: lets the planner walk recent messages and stop early when a
+  /// search term is common (see docs/performance.md).
+  @@index([createdAt, id])
+  @@index([expiresAt])
+  @@index([content(ops: raw("gin_trgm_ops"))], type: Gin, map: "messages_content_trgm_idx")
+  @@map("messages")
+}
+
+/// "Delete for me": the message stays for everyone else.
+model MessageHide {
+  userId    String   @map("user_id") @db.Uuid
+  messageId String   @map("message_id") @db.Uuid
+  hiddenAt  DateTime @default(now()) @map("hidden_at") @db.Timestamptz(3)
+
+  user    User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  message Message @relation(fields: [messageId], references: [id], onDelete: Cascade)
+
+  @@id([userId, messageId])
+  /// Offline sync: "what did I hide since t" (docs/sync.md).
+  @@index([userId, hiddenAt])
+  @@index([messageId])
+  @@map("message_hides")
+}
+
+model MessageReaction {
+  messageId String   @map("message_id") @db.Uuid
+  userId    String   @map("user_id") @db.Uuid
+  /// A single emoji (possibly a multi-codepoint sequence).
+  emoji     String   @db.VarChar(32)
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  message Message @relation(fields: [messageId], references: [id], onDelete: Cascade)
+  user    User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([messageId, userId, emoji])
+  @@map("message_reactions")
+}
+
+model MessageMention {
+  messageId String   @map("message_id") @db.Uuid
+  userId    String   @map("user_id") @db.Uuid
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  message Message @relation(fields: [messageId], references: [id], onDelete: Cascade)
+  user    User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([messageId, userId])
+  @@index([userId, createdAt])
+  @@map("message_mentions")
+}
+
+model PinnedMessage {
+  messageId      String   @id @map("message_id") @db.Uuid
+  conversationId String   @map("conversation_id") @db.Uuid
+  pinnedById     String   @map("pinned_by_id") @db.Uuid
+  pinnedAt       DateTime @default(now()) @map("pinned_at") @db.Timestamptz(3)
+
+  message      Message      @relation(fields: [messageId], references: [id], onDelete: Cascade)
+  conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  pinnedBy     User         @relation(fields: [pinnedById], references: [id], onDelete: Cascade)
+
+  @@index([conversationId, pinnedAt])
+  @@map("pinned_messages")
+}
+
+/// A message a user starred for themselves (private favourites).
+model StarredMessage {
+  userId    String   @map("user_id") @db.Uuid
+  messageId String   @map("message_id") @db.Uuid
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  user    User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  message Message @relation(fields: [messageId], references: [id], onDelete: Cascade)
+
+  @@id([userId, messageId])
+  @@index([userId, createdAt])
+  @@map("starred_messages")
+}
+
+/// Files uploaded to a conversation. Unlinked (message_id NULL) uploads older than a day are
+/// removed by a cleanup job.
+model Attachment {
+  id             String           @id @default(uuid(7)) @db.Uuid
+  conversationId String           @map("conversation_id") @db.Uuid
+  uploaderId     String           @map("uploader_id") @db.Uuid
+  messageId      String?          @map("message_id") @db.Uuid
+  kind           AttachmentKind
+  status         AttachmentStatus @default(READY)
+  /// Detected from the file's content (magic bytes), never taken from the client.
+  mimeType       String           @map("mime_type") @db.VarChar(100)
+  /// Sanitised original name, for display and Content-Disposition only.
+  fileName       String           @map("file_name") @db.VarChar(255)
+  sizeBytes      Int              @map("size_bytes")
+  sha256         String           @db.Char(64)
+  /// Server-generated storage location; user input never becomes part of it.
+  storageKey     String           @unique @map("storage_key") @db.VarChar(255)
+  thumbnailKey   String?          @map("thumbnail_key") @db.VarChar(255)
+  width          Int?
+  height         Int?
+  durationMs     Int?             @map("duration_ms")
+  createdAt      DateTime         @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  uploader     User         @relation(fields: [uploaderId], references: [id], onDelete: Restrict)
+  message      Message?     @relation(fields: [messageId], references: [id], onDelete: SetNull)
+
+  @@index([messageId, createdAt])
+  @@index([conversationId, createdAt])
+  /// Storage quota: SUM(size_bytes) per uploader as an index-only scan.
+  @@index([uploaderId, sizeBytes])
+  @@map("attachments")
+}
+
+// ─── Notifications, scheduling, moderation ─────────────────────────────────────────────────
+
+model Notification {
+  id             String           @id @default(uuid(7)) @db.Uuid
+  userId         String           @map("user_id") @db.Uuid
+  type           NotificationType
+  actorId        String?          @map("actor_id") @db.Uuid
+  conversationId String?          @map("conversation_id") @db.Uuid
+  messageId      String?          @map("message_id") @db.Uuid
+  data           Json             @default("{}")
+  /// Idempotency key (e.g. "mention:<messageId>:<userId>"): job retries never duplicate.
+  dedupeKey      String           @unique @map("dedupe_key") @db.VarChar(200)
+  readAt         DateTime?        @map("read_at") @db.Timestamptz(3)
+  createdAt      DateTime         @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  user         User          @relation("NotificationRecipient", fields: [userId], references: [id], onDelete: Cascade)
+  actor        User?         @relation("NotificationActor", fields: [actorId], references: [id], onDelete: SetNull)
+  conversation Conversation? @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  message      Message?      @relation(fields: [messageId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt(sort: Desc), id(sort: Desc)])
+  @@index([userId, readAt])
+  @@index([messageId])
+  @@map("notifications")
+}
+
+model ScheduledMessage {
+  id             String                 @id @default(uuid(7)) @db.Uuid
+  conversationId String                 @map("conversation_id") @db.Uuid
+  senderId       String                 @map("sender_id") @db.Uuid
+  content        String                 @db.VarChar(4000)
+  replyToId      String?                @map("reply_to_id") @db.Uuid
+  scheduledFor   DateTime               @map("scheduled_for") @db.Timestamptz(3)
+  status         ScheduledMessageStatus @default(PENDING)
+  /// The message created when the schedule fired (its client_message_id is this row's id).
+  sentMessageId  String?                @unique @map("sent_message_id") @db.Uuid
+  failureReason  String?                @map("failure_reason") @db.VarChar(200)
+  createdAt      DateTime               @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt      DateTime               @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  sender       User         @relation(fields: [senderId], references: [id], onDelete: Cascade)
+  sentMessage  Message?     @relation(fields: [sentMessageId], references: [id], onDelete: SetNull)
+
+  @@index([status, scheduledFor])
+  @@index([senderId, status])
+  @@map("scheduled_messages")
+}
+
+/// User reports for moderation: a user, a message (and its sender), or a group.
+model Report {
+  id             String         @id @default(uuid(7)) @db.Uuid
+  reporterId     String         @map("reporter_id") @db.Uuid
+  targetUserId   String?        @map("target_user_id") @db.Uuid
+  messageId      String?        @map("message_id") @db.Uuid
+  conversationId String?        @map("conversation_id") @db.Uuid
+  category       ReportCategory @default(OTHER)
+  /// The reporter's own words (optional).
+  reason         String?        @db.VarChar(500)
+  /// The reported message's text when the report was filed: evidence survives deletion.
+  messageContent String?        @map("message_content") @db.VarChar(4000)
+  status         ReportStatus   @default(OPEN)
+  resolvedById   String?        @map("resolved_by_id") @db.Uuid
+  resolution     String?        @db.VarChar(500)
+  resolvedAt     DateTime?      @map("resolved_at") @db.Timestamptz(3)
+  createdAt      DateTime       @default(now()) @map("created_at") @db.Timestamptz(3)
+  /// While the report is open: reporter and target (`reporter:user:message:conversation`), so
+  /// the same report cannot be open twice; filing it again returns the open one. Cleared when
+  /// the report is decided (CHECK: only open reports have one).
+  openKey        String?        @unique @map("open_key") @db.VarChar(160)
+
+  reporter     User          @relation("ReportReporter", fields: [reporterId], references: [id], onDelete: Cascade)
+  targetUser   User?         @relation("ReportTargetUser", fields: [targetUserId], references: [id], onDelete: Cascade)
+  resolvedBy   User?         @relation("ReportResolver", fields: [resolvedById], references: [id], onDelete: SetNull)
+  message      Message?      @relation(fields: [messageId], references: [id], onDelete: SetNull)
+  conversation Conversation? @relation(fields: [conversationId], references: [id], onDelete: SetNull)
+
+  @@index([status, createdAt])
+  @@index([reporterId, createdAt])
+  @@index([targetUserId])
+  @@map("reports")
+}
+
+// ─── Stories ────────────────────────────────────────────────────────────────────────────────
+
+/// A photo or short text shown for 24 hours to the people the author shares a conversation with.
+model Story {
+  id        String   @id @default(uuid(7)) @db.Uuid
+  userId    String   @map("user_id") @db.Uuid
+  text      String?  @db.VarChar(280)
+  /// Storage key of the re-encoded photo (`stories/<uuid>.webp`).
+  mediaKey  String?  @map("media_key") @db.VarChar(255)
+  width     Int?
+  height    Int?
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  expiresAt DateTime @map("expires_at") @db.Timestamptz(3)
+
+  user  User        @relation(fields: [userId], references: [id], onDelete: Cascade)
+  views StoryView[]
+
+  @@index([userId, createdAt])
+  @@index([expiresAt])
+  @@map("stories")
+}
+
+model StoryView {
+  storyId  String   @map("story_id") @db.Uuid
+  viewerId String   @map("viewer_id") @db.Uuid
+  viewedAt DateTime @default(now()) @map("viewed_at") @db.Timestamptz(3)
+
+  story  Story @relation(fields: [storyId], references: [id], onDelete: Cascade)
+  viewer User  @relation(fields: [viewerId], references: [id], onDelete: Cascade)
+
+  @@id([storyId, viewerId])
+  @@index([viewerId])
+  @@map("story_views")
+}
