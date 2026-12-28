@@ -87,3 +87,12 @@ npm run db:seed:demo
 - تسجيل الدخول بـ GitHub/Passkey اتشال من الشاشة لأن الباك مفيهوش دعمهم.
 
 - شاشات جديدة (stories، مكالمات، وسائط، Work/thread، أدمن، Schedule، Confirm، empty، الاتصال، 404/500) اتطبقت. اللي مفيهوش باك: تكرار الرسالة المجدولة، قلب الكاميرا، لون خلفية الـ story النصية.
+
+## Live demo runs on NestJS 11
+
+The live deployment is built from the `deploy/nest-11` branch, where the framework
+packages are pinned to NestJS 11. NestJS 12 ships as ES modules only, and the free
+serverless host loads the compiled app as CommonJS, so every request failed with
+`ERR_REQUIRE_ESM`. Nothing else about the application changes.
+
+The original NestJS 12 line is untouched on `main`.
