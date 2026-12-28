@@ -25,7 +25,6 @@ async function bootstrap(): Promise<void> {
   }
   const app = await NestFactory.createApplicationContext(AppModule, {
     bufferLogs: true,
-    abortOnError: false,
   });
   app.useLogger(app.get(Logger));
   logUnhandledRejections(app.get(Logger), app.get(ErrorReporter));

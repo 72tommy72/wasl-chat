@@ -52,7 +52,7 @@ export function normalizeError(exception: unknown): NormalizedError {
     const isServerError = status >= 500;
     return {
       status,
-      code: exception.errorCode ?? defaultErrorCode(status),
+      code: (exception as { code?: string }).code ?? defaultErrorCode(status),
       message: isServerError ? genericMessage(status) : exception.message,
       unexpected: isServerError,
     };

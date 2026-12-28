@@ -106,7 +106,7 @@ export class AppException extends HttpException {
     message: string,
     readonly details?: readonly ErrorDetail[],
   ) {
-    super(message, status, { errorCode: code });
+    super(message, status);
   }
 }
 

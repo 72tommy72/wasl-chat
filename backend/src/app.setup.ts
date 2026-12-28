@@ -22,16 +22,8 @@ export const API_PREFIX = 'api/v1';
  */
 export const APP_OPTIONS = {
   bufferLogs: true,
-  // Nest throws instead of calling process.abort() when bootstrap fails; main.ts handles it.
-  abortOnError: false,
   // Registered manually in configureApp(), after the request logger (see there).
   bodyParser: false,
-  // During shutdown, new requests get 503 while in-flight ones complete.
-  return503OnClosing: true,
-  // Two handlers for the same method+path is always a bug; fail at boot instead of shadowing.
-  routeConflictPolicy: { duplicate: 'error' },
-  // `/users/me` is matched before `/users/:id` regardless of declaration order.
-  routeResolutionStrategy: 'specificity',
 } satisfies NestApplicationOptions;
 
 /**
@@ -59,7 +51,15 @@ export function configureApp(app: NestExpressApplication): void {
     next();
   });
 
-  app.useSecurityHeaders();
+  // Baseline security headers (the framework's own helper is not in this version).
+  app.use((_request: unknown, response: { setHeader: (name: string, value: string) => void }, next: () => void) => {
+    response.setHeader('X-Content-Type-Options', 'nosniff');
+    response.setHeader('X-Frame-Options', 'DENY');
+    response.setHeader('Referrer-Policy', 'no-referrer');
+    response.setHeader('X-DNS-Prefetch-Control', 'off');
+    response.setHeader('Cross-Origin-Resource-Policy', 'same-site');
+    next();
+  });
 
   const allowedOrigins = config.get('CORS_ORIGINS', { infer: true });
   app.enableCors({
