@@ -1,5 +1,15 @@
 {
-  "buildCommand": "npm run build",
-  "rewrites": [{ "source": "/(.*)", "destination": "/api/index?path=$1" }],
-  "functions": { "api/index.ts": { "memory": 1024, "maxDuration": 60 } }
+  "buildCommand": "npm run build && npx prisma migrate deploy",
+  "rewrites": [
+    {
+      "source": "/(.*)",
+      "destination": "/api/index?path=$1"
+    }
+  ],
+  "functions": {
+    "api/index.ts": {
+      "memory": 1024,
+      "maxDuration": 60
+    }
+  }
 }
