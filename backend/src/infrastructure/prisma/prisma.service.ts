@@ -39,8 +39,12 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnAppli
     config: ConfigService<EnvironmentVariables, true>,
     private readonly logger: PinoLogger,
   ) {
+    const connectionString = config.get('DATABASE_URL', { infer: true });
+    // A PgBouncer pool (Neon's -pooler host, for one) rejects extra startup parameters such as
+    // statement_timeout, so the session options are only sent on a direct connection.
+    const pooled = connectionString.includes('-pooler');
     const pool = new Pool({
-      connectionString: config.get('DATABASE_URL', { infer: true }),
+      connectionString,
       max: config.get('DATABASE_POOL_SIZE', { infer: true }),
       connectionTimeoutMillis: CONNECTION_TIMEOUT_MS,
       // Shows up in pg_stat_activity, which makes connections attributable during incidents.
@@ -50,7 +54,9 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnAppli
       // instants correct whatever the server's default (verified against a non-UTC server).
       // statement_timeout: a runaway query (bad plan, lock pile-up) fails after 15 s instead
       // of holding a pooled connection forever; request handlers never need that long.
-      options: `-c TimeZone=UTC -c statement_timeout=${String(STATEMENT_TIMEOUT_MS)}`,
+      ...(pooled
+        ? {}
+        : { options: `-c TimeZone=UTC -c statement_timeout=${String(STATEMENT_TIMEOUT_MS)}` }),
     });
     super({
       adapter: new PrismaPg(pool, {
